@@ -1,0 +1,160 @@
+name: Runner Quota Guard
+
+on:
+  schedule:
+    # Reset back to GitHub-hosted runners on the 1st of every month at 00:10 UTC.
+    - cron: '10 0 1 * *'
+    # Check remaining Actions quota every 6 hours.
+    - cron: '25 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Switch mode'
+        required: true
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - github-hosted
+          - self-hosted
+
+permissions:
+  contents: read
+
+concurrency:
+  group: org-runner-quota-guard
+  cancel-in-progress: false
+
+jobs:
+  switch-runner:
+    name: Evaluate and update CI_RUNNER_LABELS
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      ORG_NAME: CanYing-Dev
+      VAR_NAME: CI_RUNNER_LABELS
+      HOSTED_LABELS: '["ubuntu-latest"]'
+      SELF_HOSTED_LABELS: '["self-hosted","Linux","X64"]'
+      QUOTA_BUFFER_MINUTES: ${{ vars.QUOTA_BUFFER_MINUTES || '200' }}
+      ORG_TOKEN: ${{ secrets.ORG_RUNNER_SWITCH_TOKEN }}
+      EVENT_NAME: ${{ github.event_name }}
+      SCHEDULE_CRON: ${{ github.event.schedule }}
+      MANUAL_MODE: ${{ inputs.mode }}
+    steps:
+      - name: Update CI_RUNNER_LABELS
+        run: |
+          node <<'EOF'
+          const org = process.env.ORG_NAME;
+          const varName = process.env.VAR_NAME;
+          const hosted = process.env.HOSTED_LABELS;
+          const selfHosted = process.env.SELF_HOSTED_LABELS;
+          const bufferMinutes = Number(process.env.QUOTA_BUFFER_MINUTES || '200');
+          const token = process.env.ORG_TOKEN;
+          const eventName = process.env.EVENT_NAME;
+          const scheduleCron = process.env.SCHEDULE_CRON;
+          const manualMode = process.env.MANUAL_MODE;
+
+          if (!token) {
+            console.error('Missing secret ORG_RUNNER_SWITCH_TOKEN. Configure a Fine-grained PAT with Org Variables (read/write) and Administration (read) permissions.');
+            process.exit(1);
+          }
+
+          async function ghApi(path, init = {}) {
+            const res = await fetch(`https://api.github.com${path}`, {
+              ...init,
+              headers: {
+                Accept: 'application/vnd.github+json',
+                Authorization: `Bearer ${token}`,
+                'X-GitHub-Api-Version': '2022-11-28',
+                ...(init.body ? { 'Content-Type': 'application/json' } : {}),
+                ...init.headers,
+              },
+            });
+            const text = await res.text();
+            const data = text ? JSON.parse(text) : null;
+            return { status: res.status, ok: res.ok, data };
+          }
+
+          async function getCurrentVariable() {
+            const res = await ghApi(`/orgs/${org}/actions/variables/${varName}`);
+            if (res.status === 404) return null;
+            if (!res.ok) throw new Error(`Failed to read ${varName}: HTTP ${res.status}`);
+            return res.data?.value ?? null;
+          }
+
+          async function setOrgVariable(value) {
+            const current = await getCurrentVariable();
+            if (current === value) {
+              console.log(`${varName} is already set to ${value}; no change needed.`);
+              return;
+            }
+            if (current === null) {
+              const res = await ghApi(`/orgs/${org}/actions/variables`, {
+                method: 'POST',
+                body: JSON.stringify({ name: varName, value, visibility: 'all' }),
+              });
+              if (!res.ok) throw new Error(`Failed to create ${varName}: HTTP ${res.status}`);
+              console.log(`Created ${varName}=${value}`);
+            } else {
+              const res = await ghApi(`/orgs/${org}/actions/variables/${varName}`, {
+                method: 'PATCH',
+                body: JSON.stringify({ name: varName, value }),
+              });
+              if (!res.ok) throw new Error(`Failed to update ${varName}: HTTP ${res.status}`);
+              console.log(`Updated ${varName}: ${current} -> ${value}`);
+            }
+          }
+
+          async function hasOnlineSelfHostedRunner() {
+            // Check org-level runners first.
+            const orgRunners = await ghApi(`/orgs/${org}/actions/runners?per_page=100`);
+            if (orgRunners.ok && Array.isArray(orgRunners.data?.runners)) {
+              if (orgRunners.data.runners.some(r => r.status === 'online')) return true;
+            }
+            // Fallback: check repo-level runners on Arche if org runners are not used.
+            const repoRunners = await ghApi(`/repos/${org}/Arche/actions/runners?per_page=100`);
+            if (repoRunners.ok && Array.isArray(repoRunners.data?.runners)) {
+              if (repoRunners.data.runners.some(r => r.status === 'online')) return true;
+            }
+            return false;
+          }
+
+          async function evaluateQuota() {
+            const billing = await ghApi(`/orgs/${org}/settings/billing/actions`);
+            if (!billing.ok) {
+              throw new Error(`Failed to read org Actions billing: HTTP ${billing.status}`);
+            }
+            const used = Number(billing.data?.total_minutes_used ?? 0);
+            const included = Number(billing.data?.included_minutes ?? 0);
+            const remaining = included - used;
+            console.log(`Actions minutes: used=${used}, included=${included}, remaining=${remaining}, buffer=${bufferMinutes}`);
+
+            if (included > 0 && remaining <= bufferMinutes) {
+              const online = await hasOnlineSelfHostedRunner();
+              if (!online) {
+                console.log('Quota is low, but no online self-hosted runner was detected; keeping current setting.');
+                return null;
+              }
+              return selfHosted;
+            }
+            return hosted;
+          }
+
+          async function main() {
+            if (eventName === 'workflow_dispatch') {
+              if (manualMode === 'github-hosted') return setOrgVariable(hosted);
+              if (manualMode === 'self-hosted') return setOrgVariable(selfHosted);
+            }
+            if (eventName === 'schedule' && scheduleCron === '10 0 1 * *') {
+              console.log('Monthly reset schedule triggered.');
+              return setOrgVariable(hosted);
+            }
+            const desired = await evaluateQuota();
+            if (desired) await setOrgVariable(desired);
+          }
+
+          main().catch(err => {
+            console.error(err instanceof Error ? err.message : String(err));
+            process.exit(1);
+          });
+          EOF
