@@ -35,6 +35,7 @@ jobs:
       VAR_NAME: CI_RUNNER_LABELS
       HOSTED_LABELS: '["ubuntu-latest"]'
       SELF_HOSTED_LABELS: '["self-hosted","Linux","X64"]'
+      QUOTA_INCLUDED_MINUTES: ${{ vars.QUOTA_INCLUDED_MINUTES || '3000' }}
       QUOTA_BUFFER_MINUTES: ${{ vars.QUOTA_BUFFER_MINUTES || '200' }}
       ORG_TOKEN: ${{ secrets.ORG_RUNNER_SWITCH_TOKEN }}
       EVENT_NAME: ${{ github.event_name }}
@@ -48,6 +49,7 @@ jobs:
           const varName = process.env.VAR_NAME;
           const hosted = process.env.HOSTED_LABELS;
           const selfHosted = process.env.SELF_HOSTED_LABELS;
+          const includedMinutes = Number(process.env.QUOTA_INCLUDED_MINUTES || '3000');
           const bufferMinutes = Number(process.env.QUOTA_BUFFER_MINUTES || '200');
           const token = process.env.ORG_TOKEN;
           const eventName = process.env.EVENT_NAME;
@@ -71,7 +73,10 @@ jobs:
               },
             });
             const text = await res.text();
-            const data = text ? JSON.parse(text) : null;
+            let data = null;
+            if (text) {
+              try { data = JSON.parse(text); } catch { data = text; }
+            }
             return { status: res.status, ok: res.ok, data };
           }
 
@@ -105,35 +110,111 @@ jobs:
             }
           }
 
-          async function hasOnlineSelfHostedRunner() {
+          async function checkSelfHostedRunners() {
             // Check org-level runners first.
             const orgRunners = await ghApi(`/orgs/${org}/actions/runners?per_page=100`);
             if (orgRunners.ok && Array.isArray(orgRunners.data?.runners)) {
-              if (orgRunners.data.runners.some(r => r.status === 'online')) return true;
+              const online = orgRunners.data.runners.some(r => r.status === 'online');
+              if (online) return { state: 'online', detail: `org runners online` };
+              if (orgRunners.data.runners.length > 0) {
+                return { state: 'offline', detail: `0/${orgRunners.data.runners.length} org runners online` };
+              }
             }
             // Fallback: check repo-level runners on Arche if org runners are not used.
             const repoRunners = await ghApi(`/repos/${org}/Arche/actions/runners?per_page=100`);
             if (repoRunners.ok && Array.isArray(repoRunners.data?.runners)) {
-              if (repoRunners.data.runners.some(r => r.status === 'online')) return true;
+              const online = repoRunners.data.runners.some(r => r.status === 'online');
+              if (online) return { state: 'online', detail: `Arche repo runners online` };
+              if (orgRunners.ok) {
+                return { state: 'offline', detail: 'no online org or Arche repo runners' };
+              }
             }
-            return false;
+            return {
+              state: 'unknown',
+              detail: `unable to inspect org runners (org HTTP ${orgRunners.status}, repo HTTP ${repoRunners.status})`,
+            };
+          }
+
+          function skuMinuteMultiplier(sku) {
+            const lower = String(sku || '').toLowerCase();
+            if (lower.includes('macos')) return 10;
+            if (lower.includes('windows')) return 2;
+            return 1;
+          }
+
+          async function fetchActionsUsageSummary() {
+            const now = new Date();
+            const year = now.getUTCFullYear();
+            const month = now.getUTCMonth() + 1;
+            const query = `year=${year}&month=${month}&product=actions`;
+
+            let res = await ghApi(`/organizations/${org}/settings/billing/usage/summary?${query}`);
+            let endpoint = 'usage/summary';
+            if (res.status === 404) {
+              res = await ghApi(`/organizations/${org}/settings/billing/usage?${query}`);
+              endpoint = 'usage';
+            }
+            if (!res.ok) {
+              const msg = typeof res.data === 'object' && res.data?.message ? ` (${res.data.message})` : '';
+              throw new Error(`Failed to read org Actions billing ${endpoint}: HTTP ${res.status}${msg}`);
+            }
+
+            const items = Array.isArray(res.data?.usageItems) ? res.data.usageItems : [];
+            let rawMinutes = 0;
+            let weightedMinutes = 0;
+            let netQuantity = 0;
+            let netAmount = 0;
+
+            const skuSummary = [];
+            for (const item of items) {
+              const product = String(item?.product || '').toLowerCase();
+              const unitType = String(item?.unitType || '').toLowerCase();
+              const sku = String(item?.sku || '');
+              const skuLower = sku.toLowerCase();
+              if (product !== 'actions' || unitType !== 'minutes') continue;
+              if (skuLower.includes('self-hosted')) continue;
+
+              const qty = Number(item.grossQuantity ?? item.quantity ?? 0);
+              const itemNetQty = Number(item.netQuantity ?? 0);
+              const itemNetAmt = Number(item.netAmount ?? 0);
+              const mult = skuMinuteMultiplier(sku);
+
+              rawMinutes += qty;
+              weightedMinutes += qty * mult;
+              netQuantity += itemNetQty;
+              netAmount += itemNetAmt;
+              skuSummary.push({ sku, qty: Number(qty.toFixed(2)), mult, netQty: Number(itemNetQty.toFixed(4)), netAmt: itemNetAmt });
+            }
+
+            return { year, month, endpoint, rawMinutes, weightedMinutes, netQuantity, netAmount, skuSummary };
           }
 
           async function evaluateQuota() {
-            const billing = await ghApi(`/orgs/${org}/settings/billing/actions`);
-            if (!billing.ok) {
-              throw new Error(`Failed to read org Actions billing: HTTP ${billing.status}`);
+            const usage = await fetchActionsUsageSummary();
+            const remaining = includedMinutes - usage.weightedMinutes;
+            console.log(
+              `Actions usage (${usage.year}-${String(usage.month).padStart(2, '0')} via ${usage.endpoint}): ` +
+              `raw=${usage.rawMinutes.toFixed(2)}, weighted=${usage.weightedMinutes.toFixed(2)}, ` +
+              `included=${includedMinutes}, remaining=${remaining.toFixed(2)}, buffer=${bufferMinutes}, ` +
+              `netQty=${usage.netQuantity.toFixed(4)}, netAmt=${usage.netAmount}`,
+            );
+            if (usage.skuSummary.length > 0) {
+              console.log('SKU breakdown:', JSON.stringify(usage.skuSummary));
             }
-            const used = Number(billing.data?.total_minutes_used ?? 0);
-            const included = Number(billing.data?.included_minutes ?? 0);
-            const remaining = included - used;
-            console.log(`Actions minutes: used=${used}, included=${included}, remaining=${remaining}, buffer=${bufferMinutes}`);
 
-            if (included > 0 && remaining <= bufferMinutes) {
-              const online = await hasOnlineSelfHostedRunner();
-              if (!online) {
-                console.log('Quota is low, but no online self-hosted runner was detected; keeping current setting.');
+            // Guard against sub-minute floating-point dust (e.g. 1e-9) in netQuantity.
+            const exhausted = usage.netQuantity >= 1 || usage.netAmount > 0;
+            const low = includedMinutes > 0 && remaining <= bufferMinutes;
+            if (exhausted || low) {
+              const runnerCheck = await checkSelfHostedRunners();
+              if (runnerCheck.state === 'offline') {
+                console.log(`Quota is low/exhausted, but confirmed no online self-hosted runner (${runnerCheck.detail}); keeping current setting.`);
                 return null;
+              }
+              if (runnerCheck.state === 'unknown') {
+                console.log(`Quota is low/exhausted; ${runnerCheck.detail}. Proceeding to switch to self-hosted runners.`);
+              } else {
+                console.log(`Quota is low/exhausted and ${runnerCheck.detail}; switching to self-hosted runners.`);
               }
               return selfHosted;
             }
